@@ -9,7 +9,7 @@ jobs:
     runs-on: windows-2025
     timeout-minutes: 12
     steps:
-      - name: Install verified upstream release and observe real shortcuts
+      - name: Isolate Electron notification activation in the official Windows release
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -25,64 +25,55 @@ jobs:
           $launcher = Join-Path $root 'bin\codexhost-start.exe'
           $exe = Join-Path $root 'libexec\codexhost-shell\codexhost-shell.exe'
           $wsh = New-Object -ComObject WScript.Shell
-          function Snapshot([string]$phase) {
-            $rows = @(Get-ChildItem -LiteralPath $programs -Filter '*.lnk' -File -Recurse | Where-Object Name -Match '(?i)codexhost|codehost' | ForEach-Object {
-              $l = $wsh.CreateShortcut($_.FullName)
-              [ordered]@{name=$_.Name; target=$l.TargetPath; args=$l.Arguments; cwd=$l.WorkingDirectory; exists=(Test-Path -LiteralPath $l.TargetPath -PathType Leaf); hash=(Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash; writeUtc=$_.LastWriteTimeUtc.ToString('o')}
-            })
-            $processes = @(Get-Process -Name 'codexhost*','explorer','StartMenuExperienceHost' -ErrorAction SilentlyContinue | Select-Object ProcessName,Id,SessionId)
-            [ordered]@{phase=$phase; version=[Environment]::OSVersion.VersionString; shortcuts=$rows; processes=$processes} | ConvertTo-Json -Depth 6 -Compress | Write-Output
+          if (!(Test-Path -LiteralPath $linkPath)) { throw 'Missing official shortcut' }
+          $consoleLink = Join-Path $programs 'codexhost console.lnk'
+          $controlBefore = (Get-FileHash -LiteralPath $consoleLink).Hash
+          $beforeHash = (Get-FileHash -LiteralPath $linkPath).Hash
+          $beforeEntry = $wsh.CreateShortcut($linkPath)
+          if ($beforeEntry.TargetPath -ne $launcher -or $beforeEntry.WorkingDirectory -ne $root) { throw 'Unexpected installer entry' }
+          # A B test in one official Electron process, keeping product name, AUMID and input link identical.
+          # CODEXHOST_SHELL_APP_DIR is the shipped, supported shell application entry override.
+          $testShell = Join-Path $env:RUNNER_TEMP 'notification-activation-probe'
+          [void](New-Item -ItemType Directory -Path $testShell)
+          $env:CODEXHOST_SHELL_APP_DIR = $testShell
+          $env:SHORTCUT_PROBE_OUT = Join-Path $testShell 'observations.json'
+          $env:SHORTCUT_PROBE_LINK = $linkPath
+          $env:SHORTCUT_PROBE_CONSOLE = $consoleLink
+          @'
+          const fs = require('node:fs');
+          const crypto = require('node:crypto');
+          const { app, shell, Notification } = require('electron');
+          const hash = p => crypto.createHash('sha256').update(fs.readFileSync(p)).digest('hex');
+          const wait = ms => new Promise(r => setTimeout(r, ms));
+          const results = [];
+          function capture(phase) {
+            const link = shell.readShortcutLink(process.env.SHORTCUT_PROBE_LINK);
+            const row = {phase, pid:process.pid, version:process.versions.electron, name:app.getName(), hash:hash(process.env.SHORTCUT_PROBE_LINK), consoleHash:hash(process.env.SHORTCUT_PROBE_CONSOLE), target:link.target, cwd:link.cwd, args:link.args, aumid:link.appUserModelId, toastCLSID:link.toastActivatorClsid || null};
+            results.push(row);
+            fs.writeFileSync(process.env.SHORTCUT_PROBE_OUT, JSON.stringify(results, null, 2));
           }
-          if (!(Test-Path -LiteralPath $linkPath)) { throw 'Installer did not create expected Start menu link' }
-          Snapshot 'installer'
-          $before = (Get-FileHash -LiteralPath $linkPath).Hash
-          $target = $wsh.CreateShortcut($linkPath).TargetPath
-          if ($target -ne $launcher) { throw "Unexpected installer shortcut target: $target" }
-          # Microsoft Sysinternals Process Monitor, only on this disposable VM.
-          $zip = Join-Path $env:RUNNER_TEMP 'ProcessMonitor.zip'
-          $pmDir = Join-Path $env:RUNNER_TEMP 'procmon-test'
-          $trace = Join-Path $env:RUNNER_TEMP 'shortcut-trace.pml'
-          $csv = Join-Path $env:RUNNER_TEMP 'shortcut-trace.csv'
-          Invoke-WebRequest 'https://download.sysinternals.com/files/ProcessMonitor.zip' -OutFile $zip
-          Expand-Archive -LiteralPath $zip -DestinationPath $pmDir
-          $pm = Join-Path $pmDir 'Procmon64.exe'
-          $sig = Get-AuthenticodeSignature -LiteralPath $pm
-          if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'Microsoft') { throw 'Unexpected Procmon signature' }
-          Start-Process -FilePath $pm -ArgumentList @('/AcceptEula','/Quiet','/Minimized','/BackingFile',$trace)
-          Start-Sleep -Seconds 3
-          try {
-            Start-Process -FilePath $linkPath
-            Start-Sleep -Seconds 8
-          } finally {
-            Start-Process -FilePath $pm -ArgumentList @('/Terminate','/Quiet') -Wait
-          }
-          Snapshot 'after official shortcut click'
-          Start-Process -FilePath $pm -ArgumentList @('/OpenLog',$trace,'/SaveAs',$csv,'/Quiet','/Minimized') -Wait
-          if (Test-Path -LiteralPath $csv) {
-            Import-Csv -LiteralPath $csv | Where-Object {
-              $_.Path -like "*Start Menu*codexhost.lnk" -or ($_.Detail -like "*Start Menu*codexhost.lnk" -and $_.Operation -match 'Rename')
-            } | Where-Object { $_.Operation -match 'Write|Rename|Disposition|EndOfFile|CreateFile' } | Select-Object 'Time of Day','Process Name',PID,Operation,Path,Result,Detail | ConvertTo-Json -Depth 3 -Compress | Write-Output
-          } else { Write-Output 'PROCMON_EXPORT_UNAVAILABLE' }
-          $after = (Get-FileHash -LiteralPath $linkPath).Hash
-          Write-Output "OFFICIAL_LINK_BYTES_CHANGED=$($before -ne $after)"
-          # On this disposable VM only, stop test processes and reopen the rewritten shortcut.
-          Get-Process -Name 'codexhost*' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-          Start-Sleep -Seconds 2
-          Start-Process -FilePath $linkPath
-          Start-Sleep -Seconds 12
-          Snapshot 'cold reopen rewritten shortcut'
-          Get-Process -Name 'codexhost-shell' -ErrorAction SilentlyContinue | Select-Object ProcessName,Id,MainWindowHandle,MainWindowTitle | ConvertTo-Json -Depth 3 -Compress | Write-Output
-          # Separate synthetic alias collision experiment; nothing from a real user is copied.
-          $aliasExe = Join-Path $root 'bin\CodeHost.exe'
-          Copy-Item -LiteralPath $launcher -Destination $aliasExe
-          $alias = $wsh.CreateShortcut($linkPath)
-          $alias.TargetPath = $aliasExe
-          $alias.Arguments = ''
-          $alias.WorkingDirectory = $root
-          $alias.Save()
-          Snapshot 'synthetic same-name alias'
-          Start-Process -FilePath $linkPath
-          Start-Sleep -Seconds 20
-          Snapshot 'after synthetic alias click'
-          Write-Output "ALIAS_LINK_TARGET_AFTER=$($wsh.CreateShortcut($linkPath).TargetPath)"
-          Write-Output "Interactive Windows Start pinning itself is not tested by this job."
+          exports.startDesktopShell = async function () {
+            capture('entry');
+            app.setAppUserModelId('com.codexhost.shell');
+            await app.whenReady();
+            await wait(5000);
+            capture('ready plus AUMID only');
+            const supported = Notification.isSupported();
+            results.push({phase:'notification-support-query',supported});
+            await wait(5000);
+            capture('after only Notification.isSupported');
+            app.quit();
+          };
+          '@ | Set-Content -LiteralPath (Join-Path $testShell 'main.cjs') -Encoding utf8NoBOM
+          $runtime = Start-Process -FilePath $exe -PassThru
+          if (-not $runtime.WaitForExit(40000)) { $runtime.Kill(); throw 'Diagnostic entry timed out' }
+          if (!(Test-Path -LiteralPath $env:SHORTCUT_PROBE_OUT)) { throw 'No diagnostic observations' }
+          $rows = @(Get-Content -LiteralPath $env:SHORTCUT_PROBE_OUT -Raw | ConvertFrom-Json)
+          foreach ($row in $rows) { Write-Output ('PROBE '+($row | ConvertTo-Json -Depth 3 -Compress)) }
+          $a = $rows | Where-Object phase -eq 'ready plus AUMID only'
+          $b = $rows | Where-Object phase -eq 'after only Notification.isSupported'
+          $call = $rows | Where-Object phase -eq 'notification-support-query'
+          if ($a.version -ne '45.8.2' -or $a.target -ne $launcher -or $a.hash -ne $beforeHash) { throw 'Control already rewrote shortcut; attribution not isolated' }
+          if (!$call.supported -or $b.target -ne $exe -or $b.cwd -ne (Split-Path $exe) -or $b.hash -eq $a.hash -or $a.pid -ne $b.pid) { throw 'Support-query trigger not reproduced' }
+          if ($b.consoleHash -ne $controlBefore) { throw 'Independent console shortcut changed' }
+          Write-Output 'CONFIRMED_SAME_PROCESS: setting the AUMID and waiting did not change the entry. A notification support query without showing a toast rewrote it.'
