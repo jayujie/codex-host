@@ -1,0 +1,59 @@
+name: Disposable Windows shortcut reproduction
+on:
+  push:
+    branches: [diagnostics/windows-shortcut-repro-20261229]
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: windows-2025
+    timeout-minutes: 12
+    steps:
+      - name: Install verified upstream release and observe real shortcuts
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $installer = Join-Path $env:RUNNER_TEMP 'codexhost-0.66.0-x64.exe'
+          $root = Join-Path $env:RUNNER_TEMP 'shortcut-repro'
+          Invoke-WebRequest 'https://github.com/BytePioneer-AI/codex-host/releases/download/v0.66.0/codexhost-0.66.0-windows-x64.exe' -OutFile $installer
+          $actual = (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne '61e81e0845ee2dc56d57703d72213a976bb76a047629767c62275bcac3530c53') { throw "Installer hash mismatch: $actual" }
+          $p = Start-Process -FilePath $installer -ArgumentList @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/SP-',('/DIR='+$root)) -PassThru -Wait
+          if ($p.ExitCode -ne 0) { throw "Installer exit code $($p.ExitCode)" }
+          $programs = [Environment]::GetFolderPath('Programs')
+          $linkPath = Join-Path $programs 'codexhost.lnk'
+          $launcher = Join-Path $root 'bin\codexhost-start.exe'
+          $exe = Join-Path $root 'libexec\codexhost-shell\codexhost-shell.exe'
+          $wsh = New-Object -ComObject WScript.Shell
+          function Snapshot([string]$phase) {
+            $rows = @(Get-ChildItem -LiteralPath $programs -Filter '*.lnk' -File -Recurse | Where-Object Name -Match '(?i)codexhost|codehost' | ForEach-Object {
+              $l = $wsh.CreateShortcut($_.FullName)
+              [ordered]@{name=$_.Name; target=$l.TargetPath; args=$l.Arguments; cwd=$l.WorkingDirectory; exists=(Test-Path -LiteralPath $l.TargetPath -PathType Leaf); hash=(Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash; writeUtc=$_.LastWriteTimeUtc.ToString('o')}
+            })
+            $processes = @(Get-Process -Name 'codexhost*','explorer','StartMenuExperienceHost' -ErrorAction SilentlyContinue | Select-Object ProcessName,Id,SessionId)
+            [ordered]@{phase=$phase; version=[Environment]::OSVersion.VersionString; shortcuts=$rows; processes=$processes} | ConvertTo-Json -Depth 6 -Compress | Write-Output
+          }
+          if (!(Test-Path -LiteralPath $linkPath)) { throw 'Installer did not create expected Start menu link' }
+          Snapshot 'installer'
+          $before = (Get-FileHash -LiteralPath $linkPath).Hash
+          $target = $wsh.CreateShortcut($linkPath).TargetPath
+          if ($target -ne $launcher) { throw "Unexpected installer shortcut target: $target" }
+          Start-Process -FilePath $linkPath
+          Start-Sleep -Seconds 20
+          Snapshot 'after official shortcut click'
+          $after = (Get-FileHash -LiteralPath $linkPath).Hash
+          Write-Output "OFFICIAL_LINK_BYTES_CHANGED=$($before -ne $after)"
+          # Separate synthetic alias collision experiment; nothing from a real user is copied.
+          $aliasExe = Join-Path $root 'bin\CodeHost.exe'
+          Copy-Item -LiteralPath $launcher -Destination $aliasExe
+          $alias = $wsh.CreateShortcut($linkPath)
+          $alias.TargetPath = $aliasExe
+          $alias.Arguments = ''
+          $alias.WorkingDirectory = $root
+          $alias.Save()
+          Snapshot 'synthetic same-name alias'
+          Start-Process -FilePath $linkPath
+          Start-Sleep -Seconds 20
+          Snapshot 'after synthetic alias click'
+          Write-Output "ALIAS_LINK_TARGET_AFTER=$($wsh.CreateShortcut($linkPath).TargetPath)"
+          Write-Output "Interactive Windows Start pinning itself is not tested by this job."
