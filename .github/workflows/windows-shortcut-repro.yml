@@ -38,11 +38,40 @@ jobs:
           $before = (Get-FileHash -LiteralPath $linkPath).Hash
           $target = $wsh.CreateShortcut($linkPath).TargetPath
           if ($target -ne $launcher) { throw "Unexpected installer shortcut target: $target" }
-          Start-Process -FilePath $linkPath
-          Start-Sleep -Seconds 20
+          # Microsoft Sysinternals Process Monitor, only on this disposable VM.
+          $zip = Join-Path $env:RUNNER_TEMP 'ProcessMonitor.zip'
+          $pmDir = Join-Path $env:RUNNER_TEMP 'procmon-test'
+          $trace = Join-Path $env:RUNNER_TEMP 'shortcut-trace.pml'
+          $csv = Join-Path $env:RUNNER_TEMP 'shortcut-trace.csv'
+          Invoke-WebRequest 'https://download.sysinternals.com/files/ProcessMonitor.zip' -OutFile $zip
+          Expand-Archive -LiteralPath $zip -DestinationPath $pmDir
+          $pm = Join-Path $pmDir 'Procmon64.exe'
+          $sig = Get-AuthenticodeSignature -LiteralPath $pm
+          if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'Microsoft') { throw 'Unexpected Procmon signature' }
+          Start-Process -FilePath $pm -ArgumentList @('/AcceptEula','/Quiet','/Minimized','/BackingFile',$trace)
+          Start-Sleep -Seconds 3
+          try {
+            Start-Process -FilePath $linkPath
+            Start-Sleep -Seconds 8
+          } finally {
+            Start-Process -FilePath $pm -ArgumentList @('/Terminate','/Quiet') -Wait
+          }
           Snapshot 'after official shortcut click'
+          Start-Process -FilePath $pm -ArgumentList @('/OpenLog',$trace,'/SaveAs',$csv,'/Quiet','/Minimized') -Wait
+          if (Test-Path -LiteralPath $csv) {
+            Import-Csv -LiteralPath $csv | Where-Object {
+              $_.Path -like "*Start Menu*codexhost.lnk" -or ($_.Detail -like "*Start Menu*codexhost.lnk" -and $_.Operation -match 'Rename')
+            } | Where-Object { $_.Operation -match 'Write|Rename|Disposition|EndOfFile|CreateFile' } | Select-Object 'Time of Day','Process Name',PID,Operation,Path,Result,Detail | ConvertTo-Json -Depth 3 -Compress | Write-Output
+          } else { Write-Output 'PROCMON_EXPORT_UNAVAILABLE' }
           $after = (Get-FileHash -LiteralPath $linkPath).Hash
           Write-Output "OFFICIAL_LINK_BYTES_CHANGED=$($before -ne $after)"
+          # On this disposable VM only, stop test processes and reopen the rewritten shortcut.
+          Get-Process -Name 'codexhost*' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+          Start-Sleep -Seconds 2
+          Start-Process -FilePath $linkPath
+          Start-Sleep -Seconds 12
+          Snapshot 'cold reopen rewritten shortcut'
+          Get-Process -Name 'codexhost-shell' -ErrorAction SilentlyContinue | Select-Object ProcessName,Id,MainWindowHandle,MainWindowTitle | ConvertTo-Json -Depth 3 -Compress | Write-Output
           # Separate synthetic alias collision experiment; nothing from a real user is copied.
           $aliasExe = Join-Path $root 'bin\CodeHost.exe'
           Copy-Item -LiteralPath $launcher -Destination $aliasExe
