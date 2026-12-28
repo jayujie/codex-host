@@ -9,7 +9,7 @@ jobs:
     runs-on: windows-2025
     timeout-minutes: 12
     steps:
-      - name: Isolate Electron notification activation in the official Windows release
+      - name: Check cold launches with same-name and separately named shortcuts
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -25,55 +25,38 @@ jobs:
           $launcher = Join-Path $root 'bin\codexhost-start.exe'
           $exe = Join-Path $root 'libexec\codexhost-shell\codexhost-shell.exe'
           $wsh = New-Object -ComObject WScript.Shell
-          if (!(Test-Path -LiteralPath $linkPath)) { throw 'Missing official shortcut' }
           $consoleLink = Join-Path $programs 'codexhost console.lnk'
-          $controlBefore = (Get-FileHash -LiteralPath $consoleLink).Hash
-          $beforeHash = (Get-FileHash -LiteralPath $linkPath).Hash
-          $beforeEntry = $wsh.CreateShortcut($linkPath)
-          if ($beforeEntry.TargetPath -ne $launcher -or $beforeEntry.WorkingDirectory -ne $root) { throw 'Unexpected installer entry' }
-          # A B test in one official Electron process, keeping product name, AUMID and input link identical.
-          # CODEXHOST_SHELL_APP_DIR is the shipped, supported shell application entry override.
-          $testShell = Join-Path $env:RUNNER_TEMP 'notification-activation-probe'
-          [void](New-Item -ItemType Directory -Path $testShell)
-          $env:CODEXHOST_SHELL_APP_DIR = $testShell
-          $env:SHORTCUT_PROBE_OUT = Join-Path $testShell 'observations.json'
-          $env:SHORTCUT_PROBE_LINK = $linkPath
-          $env:SHORTCUT_PROBE_CONSOLE = $consoleLink
-          @'
-          const fs = require('node:fs');
-          const crypto = require('node:crypto');
-          const { app, shell, Notification } = require('electron');
-          const hash = p => crypto.createHash('sha256').update(fs.readFileSync(p)).digest('hex');
-          const wait = ms => new Promise(r => setTimeout(r, ms));
-          const results = [];
-          function capture(phase) {
-            const link = shell.readShortcutLink(process.env.SHORTCUT_PROBE_LINK);
-            const row = {phase, pid:process.pid, version:process.versions.electron, name:app.getName(), hash:hash(process.env.SHORTCUT_PROBE_LINK), consoleHash:hash(process.env.SHORTCUT_PROBE_CONSOLE), target:link.target, cwd:link.cwd, args:link.args, aumid:link.appUserModelId, toastCLSID:link.toastActivatorClsid || null};
-            results.push(row);
-            fs.writeFileSync(process.env.SHORTCUT_PROBE_OUT, JSON.stringify(results, null, 2));
+          $aliasLink = Join-Path $programs 'CodeHost.lnk'
+          $aliasExe = Join-Path $root 'bin\CodeHost.exe'
+          if (!(Test-Path -LiteralPath $linkPath) -or !(Test-Path -LiteralPath $consoleLink) -or (Test-Path -LiteralPath $aliasLink) -or (Test-Path -LiteralPath $aliasExe)) { throw 'Not a pristine test environment' }
+          $consoleHash = (Get-FileHash -LiteralPath $consoleLink).Hash
+          Copy-Item -LiteralPath $launcher -Destination $aliasExe
+          $fixture = $wsh.CreateShortcut($linkPath)
+          $fixture.TargetPath = $aliasExe
+          $fixture.WorkingDirectory = $root
+          $fixture.Arguments = ''
+          $fixture.Save()
+          Copy-Item -LiteralPath $linkPath -Destination $aliasLink
+          $h0 = (Get-FileHash -LiteralPath $aliasLink).Hash
+          if ($wsh.CreateShortcut($aliasLink).TargetPath -ne $aliasExe -or $h0 -ne (Get-FileHash -LiteralPath $linkPath).Hash) { throw 'Fixtures not identical' }
+          foreach ($phase in @('cold first launch using same-name link','cold reopen using separately named link')) {
+            $entry = if ($phase.StartsWith('cold first')) { $linkPath } else { $aliasLink }
+            Start-Process -FilePath $entry
+            $deadline = [DateTime]::UtcNow.AddSeconds(45)
+            do {
+              Start-Sleep -Milliseconds 400
+              $a = $wsh.CreateShortcut($linkPath)
+              $active = @(Get-Process -Name 'codexhost-shell' -ErrorAction SilentlyContinue | Where-Object MainWindowHandle -ne 0)
+            } until (($active.Length -gt 0 -and $a.TargetPath -eq $exe) -or [DateTime]::UtcNow -ge $deadline)
+            $b = $wsh.CreateShortcut($aliasLink)
+            $ah = (Get-FileHash -LiteralPath $linkPath).Hash
+            $bh = (Get-FileHash -LiteralPath $aliasLink).Hash
+            $c = (Get-FileHash -LiteralPath $consoleLink).Hash
+            $record = [ordered]@{phase=$phase; clicked=[IO.Path]::GetFileName($entry); officialTarget=$a.TargetPath; separateTarget=$b.TargetPath; mainWindows=$active.Length; titles=@($active | ForEach-Object MainWindowTitle); sameNameRewritten=($ah -ne $h0); separatelyNamedBytesStable=($bh -eq $h0); untouchedConsole=($c -eq $consoleHash)}
+            Write-Output ('COLD_EVIDENCE '+($record | ConvertTo-Json -Depth 3 -Compress))
+            if ($a.TargetPath -ne $exe -or $b.TargetPath -ne $aliasExe -or $bh -ne $h0 -or $c -ne $consoleHash -or $active.Length -eq 0) { throw 'Expected cold-launch evidence not established' }
+            # No real user processes on this disposable VM; terminate only this installation's test processes.
+            Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -like 'codexhost*' -and $_.Path -and $_.Path.StartsWith(($root+'\'),[StringComparison]::OrdinalIgnoreCase) } | Stop-Process -Force -ErrorAction SilentlyContinue
+            Start-Sleep -Seconds 2
           }
-          exports.startDesktopShell = async function () {
-            capture('entry');
-            app.setAppUserModelId('com.codexhost.shell');
-            await app.whenReady();
-            await wait(5000);
-            capture('ready plus AUMID only');
-            const supported = Notification.isSupported();
-            results.push({phase:'notification-support-query',supported});
-            await wait(5000);
-            capture('after only Notification.isSupported');
-            app.quit();
-          };
-          '@ | Set-Content -LiteralPath (Join-Path $testShell 'main.cjs') -Encoding utf8NoBOM
-          $runtime = Start-Process -FilePath $exe -PassThru
-          if (-not $runtime.WaitForExit(40000)) { $runtime.Kill(); throw 'Diagnostic entry timed out' }
-          if (!(Test-Path -LiteralPath $env:SHORTCUT_PROBE_OUT)) { throw 'No diagnostic observations' }
-          $rows = @(Get-Content -LiteralPath $env:SHORTCUT_PROBE_OUT -Raw | ConvertFrom-Json)
-          foreach ($row in $rows) { Write-Output ('PROBE '+($row | ConvertTo-Json -Depth 3 -Compress)) }
-          $a = $rows | Where-Object phase -eq 'ready plus AUMID only'
-          $b = $rows | Where-Object phase -eq 'after only Notification.isSupported'
-          $call = $rows | Where-Object phase -eq 'notification-support-query'
-          if ($a.version -ne '45.8.2' -or $a.target -ne $launcher -or $a.hash -ne $beforeHash) { throw 'Control already rewrote shortcut; attribution not isolated' }
-          if (!$call.supported -or $b.target -ne $exe -or $b.cwd -ne (Split-Path $exe) -or $b.hash -eq $a.hash -or $a.pid -ne $b.pid) { throw 'Support-query trigger not reproduced' }
-          if ($b.consoleHash -ne $controlBefore) { throw 'Independent console shortcut changed' }
-          Write-Output 'CONFIRMED_SAME_PROCESS: setting the AUMID and waiting did not change the entry. A notification support query without showing a toast rewrote it.'
+          Write-Output 'VERIFIED: separately named shortcut stayed byte-identical and launched a window on cold reopen. Windows Start pin database and user-specific launcher are outside this test.'
